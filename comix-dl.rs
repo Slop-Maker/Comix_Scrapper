@@ -2,15 +2,16 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use reqwest::blocking::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, RETRY_AFTER};
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -23,9 +24,14 @@ const MAX_ERROR_SIZE_BYTES: u64 = 256 * 1024; // 256 KiB
 const MAX_COOKIE_SIZE_BYTES: u64 = 64 * 1024; // 64 KiB
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INFLIGHT_DNS_LOOKUPS: usize = 16;
 const MAX_IMAGE_DIMENSION: u32 = 10_000;
 const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_ALLOWED_IMAGE_MIB: u64 = 512;
+const MAX_ALLOWED_DELAY_MS: u64 = 300_000;
+
+static ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Parser)]
 #[command(
@@ -98,15 +104,51 @@ struct ChapterLink {
     name: String,
 }
 
-// --- SSRF Protection: Custom DNS Resolver with Timeout & Comprehensive IP Filtering ---
+struct DnsPermit;
+
+impl DnsPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_DNS_LOOKUPS.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_INFLIGHT_DNS_LOOKUPS {
+                return None;
+            }
+            match ACTIVE_DNS_LOOKUPS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(DnsPermit),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DnsPermit {
+    fn drop(&mut self) {
+        ACTIVE_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// --- SSRF Protection: Custom DNS Resolver with Bounded Threads, Timeout & IP Filtering ---
 struct SafeResolver;
 
 impl Resolve for SafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
+            let permit = DnsPermit::try_acquire().ok_or_else(|| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Too many concurrent/stalled DNS lookups",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
+                let _guard = permit;
                 let res = (host.as_str(), 0)
                     .to_socket_addrs()
                     .map(|iter| iter.collect::<Vec<SocketAddr>>());
@@ -150,12 +192,12 @@ fn is_private_ipv4(ipv4: &Ipv4Addr) -> bool {
         || ipv4.is_broadcast()
         || ipv4.is_documentation()
         || ipv4.is_multicast()
-        || a == 0 // 0.0.0.0/8 ("this network")
+        || a == 0 // 0.0.0.0/8
         || (a == 100 && (b & 0xC0) == 64) // 100.64.0.0/10 (CGNAT)
-        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
-        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 (deprecated 6to4 relay)
-        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (benchmarking)
-        || a >= 240 // 240.0.0.0/4 (reserved)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15
+        || a >= 240 // 240.0.0.0/4
 }
 
 fn ipv4_from_segments(hi: u16, lo: u16) -> Ipv4Addr {
@@ -187,7 +229,7 @@ fn is_private_ip(ip: &IpAddr) -> bool {
                     return is_private_ipv4(&ipv4_from_segments(seg[6], seg[7]));
                 }
             }
-            // NAT64 well-known prefix (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+            // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
             if seg[0] == 0x0064 && seg[1] == 0xff9b {
                 if seg[2] == 1 {
                     return true;
@@ -210,14 +252,27 @@ fn is_private_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Validates scheme, absence of embedded credentials, literal IPs (avoiding DNS-resolver bypass),
-/// and external-host policy.
-fn validate_target_url(url: &Url, allowed_host: &str, allow_external: bool) -> Result<()> {
+/// Validates HTTPS scheme, absence of embedded credentials, allowed port, literal IPs,
+/// local domain suffixes, and external-host policy.
+fn validate_target_url(
+    url: &Url,
+    allowed_host: &str,
+    allowed_port: u16,
+    allow_external: bool,
+) -> Result<()> {
     if url.scheme() != "https" {
         bail!("URL must use HTTPS");
     }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("URL must not contain embedded credentials");
+    }
+
+    let port = url.port_or_known_default().unwrap_or(443);
+    if port != 443 && port != allowed_port {
+        bail!("refusing connection to non-standard port {port}");
+    }
+    if !allow_external && port != allowed_port {
+        bail!("refusing connection to unexpected port {port}");
     }
 
     let host = url.host().context("URL has no host")?;
@@ -258,52 +313,66 @@ fn validate_target_url(url: &Url, allowed_host: &str, allow_external: bool) -> R
     Ok(())
 }
 
+fn origin_referer(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("https://{host}:{port}/")),
+        None => Some(format!("https://{host}/")),
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
-        eprintln!(
-            "Error: {}",
-            sanitize_for_terminal(&format!("{error:#}"))
-        );
+        eprintln!("Error: {}", sanitize_for_terminal(&format!("{error:#}")));
         std::process::exit(1);
     }
 }
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    if args.max_image_mib == 0 {
-        bail!("--max-image-mib must be > 0");
+    if args.max_image_mib == 0 || args.max_image_mib > MAX_ALLOWED_IMAGE_MIB {
+        bail!("--max-image-mib must be between 1 and {MAX_ALLOWED_IMAGE_MIB}");
     }
     if args.max_total_data_mib == 0 {
         bail!("--max-total-data-mib must be > 0");
     }
-
-    // Filesystem Security: Check for symlinks and canonicalize base output
-    is_safe_path(&args.output)?;
-    fs::create_dir_all(&args.output).context("creating base output dir")?;
-    let base_output = fs::canonicalize(&args.output).context("canonicalizing base output")?;
+    if args.max_chapters == 0 {
+        bail!("--max-chapters must be > 0");
+    }
+    if args.delay_ms > MAX_ALLOWED_DELAY_MS {
+        bail!("--delay-ms must be <= {MAX_ALLOWED_DELAY_MS}");
+    }
 
     let series_url = Url::parse(&args.series_url).context("parsing series URL")?;
     let allowed_host = series_url
         .host_str()
         .context("series URL has no host")?
         .to_string();
-    validate_target_url(&series_url, &allowed_host, true)?;
+    let allowed_port = series_url.port_or_known_default().unwrap_or(443);
+    validate_target_url(&series_url, &allowed_host, allowed_port, true)?;
+
+    // Fail fast on malformed --chapter-query before hitting network/disk
+    if let Some(extra_query) = &args.chapter_query {
+        let mut probe = series_url.clone();
+        append_query(&mut probe, extra_query)?;
+    }
+
+    // Filesystem Security: reject symlinked --output target, then canonicalize root
+    is_safe_path(&args.output)?;
+    fs::create_dir_all(&args.output).context("creating base output dir")?;
+    let base_output = fs::canonicalize(&args.output).context("canonicalizing base output")?;
 
     let user_agent = args.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
 
-    // Cookie Security: load, trim, and validate HTTP header format upfront
+    // Cookie Security: load, trim, and validate HTTP Cookie header upfront
     let cookie_value = if let Some(file) = &args.cookie_file {
         read_cookie_file(file)?
     } else {
         let env_cookie = std::env::var("COMIX_COOKIE").unwrap_or_default();
-        let trimmed = env_cookie.trim().to_string();
-        if !trimmed.is_empty() {
-            HeaderValue::from_str(&trimmed).context("COMIX_COOKIE contains invalid header bytes")?;
-        }
-        trimmed
+        validate_cookie_value(&env_cookie, "COMIX_COOKIE")?
     };
 
-    let client = build_client(user_agent, &allowed_host, args.allow_external)?;
+    let client = build_client(user_agent, &allowed_host, allowed_port, args.allow_external)?;
     let max_total_bytes = args.max_total_data_mib.saturating_mul(1024 * 1024);
     let mut stats = DownloadStats { total_bytes: 0 };
 
@@ -311,6 +380,7 @@ fn run() -> Result<()> {
         &client,
         &series_url,
         &allowed_host,
+        allowed_port,
         args.allow_external,
         None,
         &cookie_value,
@@ -323,7 +393,7 @@ fn run() -> Result<()> {
     let series_dir_name = sanitize_component(&series_title, &allowed_host);
     let series_dir = base_output.join(&series_dir_name);
 
-    is_safe_path(&series_dir)?;
+    is_safe_child_path(&base_output, &series_dir)?;
     fs::create_dir_all(&series_dir).context("creating series directory")?;
     let series_dir = fs::canonicalize(&series_dir).context("canonicalizing series dir")?;
 
@@ -332,9 +402,18 @@ fn run() -> Result<()> {
     }
 
     println!("Series: {}", sanitize_for_terminal(&series_title));
-    println!("Output: {}", sanitize_for_terminal(&series_dir.display().to_string()));
+    println!(
+        "Output: {}",
+        sanitize_for_terminal(&series_dir.display().to_string())
+    );
 
-    let chapters = collect_chapter_links(&series_document, &series_url, &allowed_host, &args)?;
+    let chapters = collect_chapter_links(
+        &series_document,
+        &series_url,
+        &allowed_host,
+        allowed_port,
+        &args,
+    )?;
     println!("Found {} chapter links.", chapters.len());
 
     let mut used_names = HashSet::new();
@@ -345,7 +424,7 @@ fn run() -> Result<()> {
         let unique_name = unique_name(chapter_name, &mut used_names);
         let chapter_dir = series_dir.join(&unique_name);
 
-        is_safe_path(&chapter_dir)?;
+        is_safe_child_path(&series_dir, &chapter_dir)?;
         fs::create_dir_all(&chapter_dir).context("creating chapter directory")?;
         let chapter_dir = fs::canonicalize(&chapter_dir).context("canonicalizing chapter dir")?;
 
@@ -354,11 +433,14 @@ fn run() -> Result<()> {
         }
 
         let complete_marker = chapter_dir.join(".complete");
-        is_safe_path(&complete_marker)?;
+        is_safe_child_path(&chapter_dir, &complete_marker)?;
 
         if !args.force && complete_marker.exists() {
             if marker_matches_url(&complete_marker, chapter.url.as_str()) {
-                println!("Skipping completed: {}", sanitize_for_terminal(&unique_name));
+                println!(
+                    "Skipping completed: {}",
+                    sanitize_for_terminal(&unique_name)
+                );
                 continue;
             } else {
                 eprintln!(
@@ -379,6 +461,7 @@ fn run() -> Result<()> {
             chapter,
             &chapter_dir,
             &allowed_host,
+            allowed_port,
             &series_url,
             &args,
             &mut stats,
@@ -386,7 +469,13 @@ fn run() -> Result<()> {
             &cookie_value,
         ) {
             Ok(pages) => {
-                let _ = write_atomic(&complete_marker, chapter.url.as_str().as_bytes());
+                if let Err(err) = write_atomic(&complete_marker, chapter.url.as_str().as_bytes()) {
+                    eprintln!(
+                        "Warning: could not write completion marker for {}: {}",
+                        sanitize_for_terminal(&chapter.name),
+                        sanitize_for_terminal(&err.to_string())
+                    );
+                }
                 println!(
                     "Processed {pages} pages -> {}",
                     sanitize_for_terminal(&chapter_dir.display().to_string())
@@ -414,7 +503,12 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn build_client(user_agent: &str, allowed_host: &str, allow_external: bool) -> Result<Client> {
+fn build_client(
+    user_agent: &str,
+    allowed_host: &str,
+    allowed_port: u16,
+    allow_external: bool,
+) -> Result<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -428,7 +522,12 @@ fn build_client(user_agent: &str, allowed_host: &str, allow_external: bool) -> R
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects");
         }
-        if let Err(err) = validate_target_url(attempt.url(), &allowed_host_owned, allow_external) {
+        if let Err(err) = validate_target_url(
+            attempt.url(),
+            &allowed_host_owned,
+            allowed_port,
+            allow_external,
+        ) {
             return attempt.error(format!("blocked redirect: {err}"));
         }
         attempt.follow()
@@ -446,7 +545,46 @@ fn build_client(user_agent: &str, allowed_host: &str, allow_external: bool) -> R
         .context("building HTTP client")
 }
 
+fn validate_cookie_value(raw: &str, source_label: &str) -> Result<String> {
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(trimmed);
+    }
+    if !trimmed.contains('=') {
+        bail!("{source_label} does not look like a valid HTTP Cookie header (missing '=')");
+    }
+    HeaderValue::from_str(&trimmed)
+        .with_context(|| format!("{source_label} contains invalid HTTP header bytes"))?;
+    Ok(trimmed)
+}
+
 fn read_cookie_file(path: &Path) -> Result<String> {
+    const FORBIDDEN_EXACT_NAMES: &[&str] = &[
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".env",
+        "shadow",
+        "passwd",
+        "authorized_keys",
+    ];
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if FORBIDDEN_EXACT_NAMES.iter().any(|bad| file_name == *bad) {
+        bail!(
+            "Refusing to load --cookie-file from a sensitive-looking filename: {}",
+            path.display()
+        );
+    }
+
     is_safe_path(path)?;
     let metadata = fs::symlink_metadata(path).context("reading cookie file metadata")?;
     if !metadata.file_type().is_file() {
@@ -482,17 +620,43 @@ fn read_cookie_file(path: &Path) -> Result<String> {
         bail!("Cookie file {} exceeds size limit", path.display());
     }
 
-    let trimmed = contents.trim().to_string();
-    if !trimmed.is_empty() {
-        HeaderValue::from_str(&trimmed).context("cookie file contains invalid HTTP header bytes")?;
-    }
-    Ok(trimmed)
+    validate_cookie_value(&contents, "cookie file")
 }
 
+/// Checks that the path itself is not a symlink (safe for user-supplied root paths even on OSes
+/// where `/var` or `/tmp` are system symlinks).
 fn is_safe_path(path: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
             bail!("Security: Path is a symbolic link: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `target` lies strictly underneath `base` (no `..`, no prefix escape) and that no
+/// component inside `base` up to `target` is a symlink.
+fn is_safe_child_path(base: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(base).map_err(|_| {
+        anyhow!(
+            "Path traversal detected: {} escapes {}",
+            target.display(),
+            base.display()
+        )
+    })?;
+
+    let mut cursor = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                cursor.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                    if meta.file_type().is_symlink() {
+                        bail!("Security: Path is a symbolic link: {}", cursor.display());
+                    }
+                }
+            }
+            _ => bail!("Security: Disallowed path component in {}", target.display()),
         }
     }
     Ok(())
@@ -516,6 +680,7 @@ fn fetch_html(
     client: &Client,
     url: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     allow_external: bool,
     referer: Option<&str>,
     cookie: &str,
@@ -526,13 +691,14 @@ fn fetch_html(
         client,
         url,
         allowed_host,
+        allowed_port,
         allow_external,
         referer,
         cookie,
     )?;
     let content_type = response
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
@@ -575,11 +741,12 @@ fn http_get_with_retry(
     client: &Client,
     url: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     allow_external: bool,
     referer: Option<&str>,
     cookie: &str,
 ) -> Result<reqwest::blocking::Response> {
-    validate_target_url(url, allowed_host, allow_external)?;
+    validate_target_url(url, allowed_host, allowed_port, allow_external)?;
 
     let mut last_error = None;
     for attempt in 1..=3u32 {
@@ -590,7 +757,7 @@ fn http_get_with_retry(
         let mut builder = client.get(url.clone());
 
         let host_str = url.host_str().unwrap_or("");
-        // Send cookies ONLY to the exact series host (not arbitrary subdomains or external hosts)
+        // Send cookies ONLY to the exact series host
         if is_exact_host(host_str, allowed_host) && !cookie.is_empty() {
             builder = builder.header(COOKIE, cookie);
         }
@@ -604,7 +771,12 @@ fn http_get_with_retry(
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
-                    validate_target_url(response.url(), allowed_host, allow_external)?;
+                    validate_target_url(
+                        response.url(),
+                        allowed_host,
+                        allowed_port,
+                        allow_external,
+                    )?;
                     return Ok(response);
                 }
 
@@ -667,6 +839,7 @@ fn download_chapter(
     chapter: &ChapterLink,
     chapter_dir: &Path,
     allowed_host: &str,
+    allowed_port: u16,
     series_url: &Url,
     args: &Args,
     stats: &mut DownloadStats,
@@ -677,6 +850,9 @@ fn download_chapter(
     if let Some(extra_query) = &args.chapter_query {
         append_query(&mut current_url, extra_query)?;
     }
+
+    let series_referer = origin_referer(series_url);
+    let chapter_referer = origin_referer(&chapter.url);
 
     let mut visited = HashSet::new();
     let mut image_urls = Vec::new();
@@ -691,14 +867,16 @@ fn download_chapter(
             client,
             &current_url,
             allowed_host,
+            allowed_port,
             args.allow_external,
-            Some(series_url.as_str()),
+            series_referer.as_deref(),
             cookie,
             stats,
             max_total_bytes,
         )?;
         let document = Html::parse_document(&html);
-        let images = collect_image_urls(&document, &current_url, allowed_host, args)?;
+        let images =
+            collect_image_urls(&document, &current_url, allowed_host, allowed_port, args)?;
 
         for url in images {
             if seen_images.insert(url.clone()) {
@@ -717,7 +895,7 @@ fn download_chapter(
         if !args.follow_next && args.next_selector.is_none() {
             break;
         }
-        match find_next_url(&document, &current_url, allowed_host, args)? {
+        match find_next_url(&document, &current_url, allowed_host, allowed_port, args)? {
             Some(next_url) => current_url = next_url,
             None => break,
         }
@@ -734,7 +912,8 @@ fn download_chapter(
             chapter_dir,
             index + 1,
             allowed_host,
-            &chapter.url,
+            allowed_port,
+            chapter_referer.as_deref(),
             args,
             cookie,
         )?;
@@ -744,18 +923,37 @@ fn download_chapter(
     Ok(image_urls.len() as u64)
 }
 
+fn is_acceptable_image_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.is_empty() {
+        return true;
+    }
+    if media_type == "image/svg+xml" {
+        return false;
+    }
+    media_type.starts_with("image/")
+        || media_type == "application/octet-stream"
+        || media_type == "binary/octet-stream"
+}
+
 fn download_image(
     client: &Client,
     url: &Url,
     chapter_dir: &Path,
     page_index: usize,
     allowed_host: &str,
-    referer: &Url,
+    allowed_port: u16,
+    referer: Option<&str>,
     args: &Args,
     cookie: &str,
 ) -> Result<u64> {
     let part_path = chapter_dir.join(format!("{page_index:03}.part"));
-    is_safe_path(&part_path)?;
+    is_safe_child_path(chapter_dir, &part_path)?;
     if part_path.exists() {
         let _ = fs::remove_file(&part_path);
     }
@@ -764,10 +962,25 @@ fn download_image(
         client,
         url,
         allowed_host,
+        allowed_port,
         args.allow_external,
-        Some(referer.as_str()),
+        referer,
         cookie,
     )?;
+
+    if let Some(ct) = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_acceptable_image_content_type(ct) {
+            bail!(
+                "unexpected content type '{}' for image",
+                sanitize_for_terminal(ct)
+            );
+        }
+    }
+
     let max_bytes = args.max_image_mib.saturating_mul(1024 * 1024);
 
     let mut file = fs::OpenOptions::new()
@@ -797,9 +1010,9 @@ fn download_image(
     }
 
     let destination = chapter_dir.join(format!("{page_index:03}.png"));
-    is_safe_path(&destination)?;
+    is_safe_child_path(chapter_dir, &destination)?;
     let tmp_png_path = chapter_dir.join(format!("{page_index:03}.png.tmp"));
-    is_safe_path(&tmp_png_path)?;
+    is_safe_child_path(chapter_dir, &tmp_png_path)?;
     if tmp_png_path.exists() {
         let _ = fs::remove_file(&tmp_png_path);
     }
@@ -853,11 +1066,21 @@ fn validate_and_reencode_image(src_path: &Path, dest_tmp_path: &Path) -> Result<
     let mut file = fs::File::open(src_path)?;
     let mut header_buf = [0u8; 1024];
     let read = file.read(&mut header_buf)?;
-    let text = String::from_utf8_lossy(&header_buf[..read]).to_ascii_lowercase();
-    if text.contains("<svg") || text.contains("<?xml") {
+    drop(file);
+
+    let prefix = &header_buf[..read];
+    // Reject UTF-16 BOMs (not valid raster image headers; avoids UTF-16 XML/SVG smuggling)
+    if prefix.starts_with(&[0xFF, 0xFE]) || prefix.starts_with(&[0xFE, 0xFF]) {
+        bail!("Unsupported UTF-16 text/XML file");
+    }
+    let text = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("<svg")
+        || trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<!doctype svg")
+    {
         bail!("SVG files are not supported");
     }
-    drop(file);
 
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
@@ -921,6 +1144,7 @@ fn collect_chapter_links(
     document: &Html,
     series_url: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
 ) -> Result<Vec<ChapterLink>> {
     let mut links = Vec::new();
@@ -933,6 +1157,7 @@ fn collect_chapter_links(
             &selector,
             series_url,
             allowed_host,
+            allowed_port,
             args.allow_external,
             &mut links,
             &mut seen,
@@ -948,6 +1173,7 @@ fn collect_chapter_links(
                     &selector,
                     series_url,
                     allowed_host,
+                    allowed_port,
                     args.allow_external,
                     &mut links,
                     &mut seen,
@@ -955,7 +1181,7 @@ fn collect_chapter_links(
             }
         }
         if links.is_empty() {
-            let selector = Selector::parse("a[href]").unwrap();
+            let selector = Selector::parse("a[href]").expect("valid static selector");
             for element in document.select(&selector) {
                 let href = element.value().attr("href").unwrap_or("");
                 let text = element.text().collect::<Vec<_>>().join(" ");
@@ -965,6 +1191,7 @@ fn collect_chapter_links(
                         &text,
                         series_url,
                         allowed_host,
+                        allowed_port,
                         args.allow_external,
                         &mut links,
                         &mut seen,
@@ -977,6 +1204,11 @@ fn collect_chapter_links(
         links.reverse();
     }
     if links.len() > args.max_chapters {
+        let dropped = links.len() - args.max_chapters;
+        eprintln!(
+            "Warning: truncating chapter list to --max-chapters={}; {} chapter(s) skipped",
+            args.max_chapters, dropped
+        );
         links.truncate(args.max_chapters);
     }
     if links.is_empty() {
@@ -990,6 +1222,7 @@ fn add_links_from_selector(
     selector: &Selector,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     allow_external: bool,
     links: &mut Vec<ChapterLink>,
     seen: &mut HashSet<Url>,
@@ -997,7 +1230,16 @@ fn add_links_from_selector(
     for element in document.select(selector) {
         let href = element.value().attr("href").unwrap_or("");
         let text = element.text().collect::<Vec<_>>().join(" ");
-        try_add_chapter_url(href, &text, base, allowed_host, allow_external, links, seen);
+        try_add_chapter_url(
+            href,
+            &text,
+            base,
+            allowed_host,
+            allowed_port,
+            allow_external,
+            links,
+            seen,
+        );
     }
 }
 
@@ -1005,6 +1247,7 @@ fn normalize_and_validate_scraped_url(
     raw: &str,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     allow_external: bool,
 ) -> Option<Url> {
     let raw = raw.trim();
@@ -1016,7 +1259,7 @@ fn normalize_and_validate_scraped_url(
     if url.scheme() == "http" {
         let _ = url.set_scheme("https");
     }
-    validate_target_url(&url, allowed_host, allow_external).ok()?;
+    validate_target_url(&url, allowed_host, allowed_port, allow_external).ok()?;
     Some(url)
 }
 
@@ -1025,12 +1268,18 @@ fn try_add_chapter_url(
     text: &str,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     allow_external: bool,
     links: &mut Vec<ChapterLink>,
     seen: &mut HashSet<Url>,
 ) -> bool {
-    let Some(url) = normalize_and_validate_scraped_url(href, base, allowed_host, allow_external)
-    else {
+    let Some(url) = normalize_and_validate_scraped_url(
+        href,
+        base,
+        allowed_host,
+        allowed_port,
+        allow_external,
+    ) else {
         return false;
     };
     if url == *base {
@@ -1122,6 +1371,7 @@ fn collect_image_urls(
     document: &Html,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
 ) -> Result<Vec<Url>> {
     let mut urls = Vec::new();
@@ -1134,6 +1384,7 @@ fn collect_image_urls(
             &selector,
             base,
             allowed_host,
+            allowed_port,
             args,
             &mut urls,
             &mut seen,
@@ -1149,6 +1400,7 @@ fn collect_image_urls(
                 &selector,
                 base,
                 allowed_host,
+                allowed_port,
                 args,
                 &mut urls,
                 &mut seen,
@@ -1166,12 +1418,13 @@ fn collect_images_with_selector(
     selector: &Selector,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
     urls: &mut Vec<Url>,
     seen: &mut HashSet<Url>,
 ) {
     for element in document.select(selector) {
-        if let Some(url) = image_url_from_element(element, base, allowed_host, args) {
+        if let Some(url) = image_url_from_element(element, base, allowed_host, allowed_port, args) {
             if is_obvious_non_content(&url) {
                 continue;
             }
@@ -1186,6 +1439,7 @@ fn image_url_from_element(
     element: ElementRef,
     base: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
 ) -> Option<Url> {
     let mut attrs: Vec<String> = Vec::new();
@@ -1209,6 +1463,7 @@ fn image_url_from_element(
                     raw_url,
                     base,
                     allowed_host,
+                    allowed_port,
                     args.allow_external,
                 ) {
                     return Some(url);
@@ -1270,21 +1525,29 @@ fn find_next_url(
     document: &Html,
     current: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
 ) -> Result<Option<Url>> {
     if let Some(custom) = &args.next_selector {
         let selector =
             Selector::parse(custom).map_err(|e| anyhow!("invalid --next-selector: {e:?}"))?;
-        if let Some(url) = next_from_selector(document, &selector, current, allowed_host, args) {
+        if let Some(url) =
+            next_from_selector(document, &selector, current, allowed_host, allowed_port, args)
+        {
             return Ok(Some(url));
         }
     }
     if args.follow_next {
         for selector_text in default_next_selectors() {
             if let Ok(selector) = Selector::parse(selector_text) {
-                if let Some(url) =
-                    next_from_selector(document, &selector, current, allowed_host, args)
-                {
+                if let Some(url) = next_from_selector(
+                    document,
+                    &selector,
+                    current,
+                    allowed_host,
+                    allowed_port,
+                    args,
+                ) {
                     return Ok(Some(url));
                 }
             }
@@ -1298,6 +1561,7 @@ fn next_from_selector(
     selector: &Selector,
     current: &Url,
     allowed_host: &str,
+    allowed_port: u16,
     args: &Args,
 ) -> Option<Url> {
     for element in document.select(selector) {
@@ -1306,6 +1570,7 @@ fn next_from_selector(
                 href,
                 current,
                 allowed_host,
+                allowed_port,
                 args.allow_external,
             ) {
                 if url != *current {
@@ -1365,18 +1630,42 @@ fn sanitize_component_inner(input: &str) -> String {
     cleaned.chars().take(80).collect()
 }
 
-fn sanitize_component(input: &str, fallback: &str) -> String {
-    let cleaned = sanitize_component_inner(input);
+fn is_windows_reserved_name(name: &str) -> bool {
+    const WINDOWS_RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    WINDOWS_RESERVED.contains(&base.as_str())
+}
+
+fn sanitize_single_component(raw: &str) -> String {
+    let cleaned = sanitize_component_inner(raw);
     if cleaned.is_empty() {
-        let cleaned_fallback = sanitize_component_inner(fallback);
-        if cleaned_fallback.is_empty() {
-            "item".to_string()
-        } else {
-            cleaned_fallback
-        }
+        return String::new();
+    }
+    if is_windows_reserved_name(&cleaned) {
+        format!("_{cleaned}").chars().take(80).collect()
     } else {
         cleaned
     }
+}
+
+fn sanitize_component(input: &str, fallback: &str) -> String {
+    let primary = sanitize_single_component(input);
+    if !primary.is_empty() {
+        return primary;
+    }
+    let secondary = sanitize_single_component(fallback);
+    if !secondary.is_empty() {
+        return secondary;
+    }
+    "item".to_string()
 }
 
 fn clean_text(input: &str) -> String {
@@ -1407,13 +1696,17 @@ fn unique_name(name: String, used: &mut HashSet<String>) -> String {
     if used.insert(name.clone()) {
         return name;
     }
-    for suffix in 2.. {
+    for suffix in 2..=10_000u32 {
         let candidate = format!("{name} - {suffix}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
     }
-    unreachable!()
+    let mut fallback = format!("{name} - {}", used.len());
+    while !used.insert(fallback.clone()) {
+        fallback.push('_');
+    }
+    fallback
 }
 
 fn truncate_for_error(input: &str, max_chars: usize) -> String {
@@ -1448,7 +1741,9 @@ mod tests {
         assert!(is_private_ip(&IpAddr::from_str("240.0.0.1").unwrap()));
         assert!(is_private_ip(&IpAddr::from_str("::1").unwrap()));
         assert!(is_private_ip(&IpAddr::from_str("::ffff:127.0.0.1").unwrap()));
-        assert!(is_private_ip(&IpAddr::from_str("::ffff:169.254.169.254").unwrap()));
+        assert!(is_private_ip(
+            &IpAddr::from_str("::ffff:169.254.169.254").unwrap()
+        ));
         assert!(is_private_ip(&IpAddr::from_str("64:ff9b::127.0.0.1").unwrap()));
         assert!(is_private_ip(&IpAddr::from_str("2001::1").unwrap()));
         assert!(!is_private_ip(&IpAddr::from_str("8.8.8.8").unwrap()));
@@ -1456,22 +1751,25 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_target_url_blocks_ip_literals_and_creds() {
+    fn test_validate_target_url_blocks_ip_literals_creds_and_ports() {
         let local_v4 = Url::parse("https://127.0.0.1/admin").unwrap();
-        assert!(validate_target_url(&local_v4, "127.0.0.1", true).is_err());
+        assert!(validate_target_url(&local_v4, "127.0.0.1", 443, true).is_err());
 
         let mapped_v6 = Url::parse("https://[::ffff:169.254.169.254]/latest").unwrap();
-        assert!(validate_target_url(&mapped_v6, "::ffff:169.254.169.254", true).is_err());
+        assert!(validate_target_url(&mapped_v6, "::ffff:169.254.169.254", 443, true).is_err());
 
         let creds = Url::parse("https://user:pass@comix.to/series").unwrap();
-        assert!(validate_target_url(&creds, "comix.to", false).is_err());
+        assert!(validate_target_url(&creds, "comix.to", 443, false).is_err());
 
         let insecure = Url::parse("http://comix.to/series").unwrap();
-        assert!(validate_target_url(&insecure, "comix.to", false).is_err());
+        assert!(validate_target_url(&insecure, "comix.to", 443, false).is_err());
+
+        let bad_port = Url::parse("https://comix.to:6379/series").unwrap();
+        assert!(validate_target_url(&bad_port, "comix.to", 443, true).is_err());
 
         let external = Url::parse("https://evil.com/img.png").unwrap();
-        assert!(validate_target_url(&external, "comix.to", false).is_err());
-        assert!(validate_target_url(&external, "comix.to", true).is_ok());
+        assert!(validate_target_url(&external, "comix.to", 443, false).is_err());
+        assert!(validate_target_url(&external, "comix.to", 443, true).is_ok());
     }
 
     #[test]
@@ -1499,7 +1797,6 @@ mod tests {
         assert!(!sanitized.contains(".."));
         assert!(!sanitized.contains('/'));
 
-        // Unclean fallback is also sanitized
         let from_empty = sanitize_component("...", "../evil:host");
         assert!(!from_empty.contains('/'));
         assert!(!from_empty.contains(':'));
@@ -1520,10 +1817,71 @@ mod tests {
         let cdn_url = "https://cdn.example.com/image/w_800,q_auto/01.jpg";
         assert_eq!(parse_image_attr("src", cdn_url), Some(cdn_url));
 
-        let srcset = "https://cdn.example.com/01-sm.jpg 400w, https://cdn.example.com/01-lg.jpg 1200w";
+        let srcset =
+            "https://cdn.example.com/01-sm.jpg 400w, https://cdn.example.com/01-lg.jpg 1200w";
         assert_eq!(
             parse_image_attr("srcset", srcset),
             Some("https://cdn.example.com/01-lg.jpg")
         );
+    }
+
+    #[test]
+    fn unique_name_is_bounded_and_unique() {
+        let mut used = HashSet::new();
+        used.insert("page".to_string());
+        for _ in 0..50 {
+            let name = unique_name("page".to_string(), &mut used);
+            assert!(used.contains(&name));
+        }
+        assert_eq!(used.len(), 51);
+    }
+
+    #[test]
+    fn sanitize_component_blocks_windows_reserved_names() {
+        assert_ne!(sanitize_component("con", "fallback"), "con");
+        assert_ne!(sanitize_component("nul.png", "fallback"), "nul.png");
+        assert_ne!(sanitize_component("con .png", "fallback"), "con .png");
+        assert_ne!(sanitize_component("...", "con"), "con");
+        assert_ne!(sanitize_component("COM1", "fallback"), "COM1");
+        assert_eq!(sanitize_component("Chapter 12", "fallback"), "Chapter 12");
+    }
+
+    #[test]
+    fn safe_child_path_rejects_symlinked_ancestor_inside_base() {
+        let dir = std::env::temp_dir().join(format!("comixdl_test_{}", std::process::id()));
+        let base = dir.join("base");
+        let real = dir.join("real");
+        let link = base.join("link");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let canonical_base = fs::canonicalize(&base).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let victim = canonical_base.join("link").join("out.png");
+        let result = is_safe_child_path(&canonical_base, &victim);
+        let _ = fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        assert!(
+            result.is_err(),
+            "symlinked ancestor inside base must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_image_content_type_filter() {
+        assert!(is_acceptable_image_content_type("image/jpeg"));
+        assert!(is_acceptable_image_content_type("image/webp; charset=utf-8"));
+        assert!(is_acceptable_image_content_type("application/octet-stream"));
+        assert!(!is_acceptable_image_content_type("text/html; charset=utf-8"));
+        assert!(!is_acceptable_image_content_type("image/svg+xml"));
+    }
+
+    #[test]
+    fn test_cookie_validation() {
+        assert!(validate_cookie_value("session=abc123", "test").is_ok());
+        assert!(validate_cookie_value("", "test").is_ok());
+        assert!(validate_cookie_value("not_a_cookie", "test").is_err());
+        assert!(validate_cookie_value("session=abc\nX-Injected: 1", "test").is_err());
     }
 }
